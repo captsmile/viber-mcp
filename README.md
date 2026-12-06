@@ -36,7 +36,7 @@ Paths in `send_attachment` / `pull_latest_media` are paths on the Viber PC.
 |---|---|
 | `list_chats()` | screenshot of the chat list (titles aren't in the UI tree — read them from the image) |
 | `open_chat(query)` | search by name/number, open the first result; returns `opened=` + header screenshot |
-| `read_messages(limit, older)` | messages of the open chat, oldest→newest: `{direction: in/out, kind: text/media, text}`. `older` pages back through history: `read_messages(20, 20)` = the 20 messages before the latest 20. Older history is loaded by scrolling the chat in the background (≈10 s per 40 messages, capped by `desktop.read_timeout`, default 15 s); if it runs out, a trailing `kind: notice` item says why |
+| `read_messages(limit, older, timeout_s)` | messages of the open chat, oldest→newest: `{direction: in/out, kind: text/media, text}`. `older` skips the N newest, so chained calls `(100,0)`, `(100,100)`, `(100,200)`… walk back through history without duplicates; each call continues from where the previous one stopped (cached ~10 min per chat). History is loaded by scrolling in the background, ≈10 messages/s, bounded by `timeout_s` (default `desktop.read_timeout` = 30 s, max 180). A trailing `kind: notice` item (`loaded`, `reached_start`) appears when fewer messages were available. No sender names or dates — use `screenshot('chat')` |
 | `send_message(text)` | send text (Unicode, emoji, multi-line) to the open chat |
 | `send_attachment(local_path, caption)` | send any file; images/videos via Viber's preview with caption, documents directly (caption follows as a separate message) |
 | `pull_latest_media(count, dest_dir)` | copy newest files from `Documents\ViberDownloads` |

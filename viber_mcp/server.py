@@ -73,15 +73,22 @@ def open_chat(query: str):
 
 
 @mcp.tool()
-def read_messages(limit: int = 20, older: int = 0) -> list:
+def read_messages(limit: int = 20, older: int = 0, timeout_s: float = 0) -> list:
     """Read messages of the open chat, oldest->newest:
     [{direction: 'in'|'out', kind: 'text'|'media', text}].
-    `older` pages back through history: returns `limit` messages that end `older` messages
-    before the newest (older=0 -> the latest ones; older=20 with limit=20 -> the 20 before
-    those). Older history is loaded by scrolling the chat in the background; it is scrolled
-    back afterwards. Fewer items are returned when the start of the chat is reached.
-    Sender names and times are not exposed — use screenshot('chat') when you need them."""
-    return viber().read_messages(limit, older)
+
+    older: skip this many newest messages (pagination). Chain calls to walk back through
+      history without duplicates: (100, 0), (100, 100), (100, 200)... Each call continues
+      scrolling from where the previous one stopped (read history is cached ~10 min per
+      chat; opening a chat or sending resets it), so it doesn't reload from the bottom.
+    limit=0: everything that can be loaded within the time limit.
+    timeout_s: time budget for this call (default desktop.read_timeout = 30 s, max 180).
+      Viber loads roughly 10 messages per second of scrolling.
+    If fewer messages than requested were available, a last item
+    {kind: 'notice', loaded: N, reached_start: bool, text} says why (time limit -> call
+    again with the same arguments to continue; reached_start -> beginning of the chat).
+    Sender names and dates are not exposed by Viber's UI tree — use screenshot('chat')."""
+    return viber().read_messages(limit, older, timeout_s or None)
 
 
 @mcp.tool()

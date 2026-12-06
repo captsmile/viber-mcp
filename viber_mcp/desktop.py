@@ -38,6 +38,8 @@ DEFAULT_CLASSES = {
     "popup": "QQuickPopupItem",          # overlay used for the attachment preview
     "preview_caption": "TextArea_",      # caption field in the attachment preview
     "preview_send": "RoundIconButton_",  # send button in the attachment preview
+    "feed_scrollbar": "ScrollBar_",      # chat feed scrollbar (RangeValue 0..100)
+    "scroll_to_bottom": "ScrollToBottomItem_",  # "jump to newest" button over the feed
 }
 
 
@@ -54,7 +56,9 @@ class ViberDesktop:
         self.cls = {**DEFAULT_CLASSES, **d.get("classes", {})}
         self.delay = float(d.get("ui_delay", 1.0))
         self.restore_focus = bool(d.get("restore_focus", True))
-        self.read_timeout = float(d.get("read_timeout", 15))
+        self.read_timeout = float(d.get("read_timeout", 30))
+        self.history_ttl = float(d.get("history_ttl", 600))
+        self._hist: Dict = {}
         self._lock = threading.RLock()
 
     # ---- plumbing ---------------------------------------------------------
@@ -154,6 +158,7 @@ class ViberDesktop:
         return self._call(self._open_chat, query)
 
     def _open_chat(self, query: str) -> bool:
+        self._hist = {}
         win, bg = self._window()
         split = self._require(win, "split_view").BoundingRectangle
         search = self._require(win, "search_input")
@@ -178,79 +183,135 @@ class ViberDesktop:
         self._clear_search(win, bg)  # restore the normal chat list
         return opened
 
-    def read_messages(self, limit: int = 20, older: int = 0) -> List[Dict]:
-        return self._call(self._read_messages, limit, older)
+    def read_messages(self, limit: int = 20, older: int = 0,
+                      timeout_s: Optional[float] = None) -> List[Dict]:
+        return self._call(self._read_messages, limit, older, timeout_s)
 
-    def _read_messages(self, limit: int, older: int = 0) -> List[Dict]:
+    def _read_messages(self, limit: int, older: int = 0,
+                       timeout_s: Optional[float] = None) -> List[Dict]:
         """`limit` messages ending `older` messages before the newest one (older=0 -> latest).
 
-        When more history is needed than is currently loaded, the feed is scrolled up with
-        background wheel messages (Viber lazy-loads history) and scrolled back afterwards.
-        The whole call is bounded by desktop.read_timeout seconds (default 15); if history
-        runs out or time is up, fewer messages are returned plus a trailing
-        {"kind": "notice"} item saying why.
+        History is lazy-loaded by Viber, so the feed is scrolled up with background wheel
+        messages. Everything read is cached (per chat, `history_ttl` seconds) and the feed is
+        left where it stopped, so a follow-up call with a larger `older` continues from there
+        instead of starting at the bottom again. older=0 always returns to the newest message.
+        When fewer than requested could be loaded (time limit / start of chat) a trailing
+        {"kind": "notice", "loaded": N, "reached_start": bool} item is appended.
         """
         win, bg = self._window()
-        acc = self._snapshot(win)
-        older = max(0, older)
-        need = (limit or 0) + older
-        if older == 0 and (not limit or len(acc) >= limit):
-            return acc[-limit:] if limit else acc
-        deadline = time.time() + self.read_timeout
+        older = max(0, int(older))
+        limit = max(0, int(limit or 0))
+        need = limit + older if limit else 0
+        timeout = min(max(float(timeout_s or self.read_timeout), 5.0), 180.0)
+        deadline = time.time() + timeout
         S = self._require(win, "chat_stack").BoundingRectangle
         x, y = (S.left + S.right) // 2, (S.top + S.bottom) // 2
-        acc = self._scroll_to_bottom(win, bg, x, y, acc, deadline)  # start from the newest
-        bottom = acc[-1] if acc else None
-        stalls, reason = 0, None
-        try:
-            while len(acc) < need:
-                if time.time() > deadline - 3:  # keep ~3 s to scroll back
-                    reason = "time limit reached"
+
+        snap = self._snapshot(win)
+        if older == 0 and limit and len(snap) >= limit and self._scroll_pos(win) >= 99.5:
+            return snap[-limit:]  # fast path: everything asked for is on screen
+
+        h = self._hist
+        fresh = time.time() - h.get("t", 0) < self.history_ttl
+        if older == 0 or not fresh:
+            snap = self._scroll_to_bottom(win, bg, x, y, snap, deadline)
+        acc = None
+        if fresh and h.get("acc"):
+            acc = self._merge_older(snap, h["acc"])  # still the same chat & history?
+        if acc is None:  # nothing usable cached: start over from the bottom
+            acc = snap
+            h = self._hist = {"acc": acc, "reached_start": False}
+
+        reached_start = bool(h.get("reached_start"))
+        timed_out = lost = False
+        if not need or len(acc) < need:
+            # Feed may be at the bottom (fresh) or where the last call stopped (resumed);
+            # either way the view overlaps acc, so wheel up and keep merging.
+            step, stalls = 3, 0
+            while (not need or len(acc) < need) and not reached_start:
+                if time.time() > deadline:
+                    timed_out = True
                     break
-                bg.wheel(x, y, 3)
+                bg.wheel(x, y, step)
                 time.sleep(0.25)
-                merged = self._merge_older(self._snapshot(win), acc)
+                cur = self._snapshot(win)
+                merged = self._merge_older(cur, acc)
                 back = 0
-                while merged is None and back < 3:  # jumped past the overlap -> step back
+                while merged is None and back < 4:  # jumped past the overlap -> step back
                     bg.wheel(x, y, -1)
                     back += 1
                     time.sleep(0.3)
-                    merged = self._merge_older(self._snapshot(win), acc)
+                    cur = self._snapshot(win)
+                    merged = self._merge_older(cur, acc)
                 if merged is None:
-                    reason = "lost track of the scroll position"
+                    lost = True
                     break
-                if len(merged) == len(acc):
-                    stalls += 1  # top of history, or Viber still loading it
-                    if stalls >= 4:
-                        reason = "start of the chat reached"
+                added = len(merged) - len(acc)
+                if added == 0 and cur and cur[0] != acc[0]:
+                    step = 6  # still inside already-read history: catch up quickly
+                elif added == 0:
+                    stalls += 1  # top of history, or Viber still loading older messages
+                    if stalls >= 4 and self._scroll_pos(win) <= 0.5:
+                        reached_start = True
+                    elif stalls >= 8:
+                        reached_start = self._scroll_pos(win) <= 0.5
                         break
-                    time.sleep(0.5 * stalls)
+                    time.sleep(0.4 * min(stalls, 3))
+                    step = 3
                 else:
                     stalls = 0
+                    step = min(step + 1, 6) if len(cur) - added >= 3 else max(2, step - 1)
                 acc = merged
-        finally:
-            self._scroll_to_bottom(win, bg, x, y, None, deadline + 5, bottom)
+        self._hist = {"acc": acc, "t": time.time(), "reached_start": reached_start}
+
         end = max(0, len(acc) - older)
         out = acc[max(0, end - limit):end] if limit else acc[:end]
-        if reason and len(acc) < need:
-            out.append({"direction": "", "kind": "notice",
-                        "text": f"{reason}: only {len(acc)} of {need} messages loaded"})
+        if (need and len(acc) < need) or (not limit) or lost:
+            reason = ("lost track of the scroll position" if lost else
+                      "start of the chat reached" if reached_start else
+                      "time limit reached" if timed_out else "")
+            out.append({"direction": "", "kind": "notice", "loaded": len(acc),
+                        "reached_start": reached_start,
+                        "text": f"{reason + ': ' if reason else ''}{len(acc)} messages loaded"
+                                + ("" if reached_start or not need else
+                                   f" of {need} requested; call again to continue")})
         return out
 
+    def _scroll_pos(self, win) -> float:
+        """Feed scrollbar position, 0 (top of loaded history) .. 100 (newest). 100 if unknown."""
+        stack = self._find(win, "chat_stack")
+        if stack:
+            for c, _ in auto.WalkControl(stack, maxDepth=4):
+                if (c.ClassName or "").startswith(self.cls["feed_scrollbar"]):
+                    try:
+                        return float(c.GetRangeValuePattern().Value)
+                    except Exception:
+                        break
+        return 100.0
+
     def _scroll_to_bottom(self, win, bg, x: int, y: int, snap: Optional[List[Dict]] = None,
-                          deadline: float = 0, bottom: Optional[Dict] = None) -> List[Dict]:
-        """Wheel down until the known newest message is last (or the feed stops changing)."""
+                          deadline: float = 0) -> List[Dict]:
+        """Wheel down until the scrollbar is at the bottom and the feed stops changing."""
         snap = snap if snap is not None else self._snapshot(win)
-        deadline = deadline or time.time() + 5
-        while True:
-            if bottom is not None and snap and snap[-1] == bottom:
-                return snap
+        end = max(deadline, time.time() + 5) if deadline else time.time() + 10
+        if self._scroll_pos(win) < 99.5:
+            btn = self._find(win, "scroll_to_bottom")  # Viber's "jump to newest" button
+            if btn is not None:
+                bg.click_rect(btn.BoundingRectangle)
+                time.sleep(0.6)
+                snap = self._snapshot(win)
+        while time.time() < end:
+            if self._scroll_pos(win) >= 99.5:
+                time.sleep(0.2)
+                nxt = self._snapshot(win)
+                if nxt == snap:
+                    return nxt
+                snap = nxt
+                continue
             bg.wheel(x, y, -30)
             time.sleep(0.3)
-            nxt = self._snapshot(win)
-            if (bottom is None and nxt == snap) or time.time() > deadline:
-                return nxt
-            snap = nxt
+            snap = self._snapshot(win)
+        return snap
 
     @staticmethod
     def _merge_older(snap: List[Dict], acc: List[Dict]) -> Optional[List[Dict]]:
@@ -313,6 +374,7 @@ class ViberDesktop:
     def _send_message(self, text: str) -> bool:
         if not text.strip():
             raise ValueError("Empty message")
+        self._hist = {}
         win, bg = self._window()
         composer = self._require(win, "composer")
         bg.click_rect(composer.BoundingRectangle)
@@ -335,6 +397,7 @@ class ViberDesktop:
         path = os.path.abspath(local_path)
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
+        self._hist = {}
         win, bg = self._window()
         composer = self._require(win, "composer")
         before = self._feed_signature(win)
