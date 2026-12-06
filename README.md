@@ -70,3 +70,7 @@ update the prefix in `config.json`.
 ## Caveat
 Automating a personal Viber account is against Viber's ToS and there is no
 official personal API (the Bot API is for public bots only).
+
+## Contributing & license
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Licensed under the [MIT License](LICENSE).
