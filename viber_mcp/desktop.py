@@ -59,6 +59,7 @@ class ViberDesktop:
         self.read_timeout = float(d.get("read_timeout", 30))
         self.history_ttl = float(d.get("history_ttl", 600))
         self._hist: Dict = {}
+        self._last_snap: List[Dict] = []
         self._lock = threading.RLock()
 
     # ---- plumbing ---------------------------------------------------------
@@ -218,6 +219,13 @@ class ViberDesktop:
         acc = None
         if fresh and h.get("acc"):
             acc = self._merge_older(snap, h["acc"])  # still the same chat & history?
+            if acc is None:
+                # The view drifted away from the cached range (e.g. Viber inserted a freshly
+                # loaded batch above). Search back down for it before giving up the cache.
+                acc = self._realign(win, bg, x, y, h["acc"], 40, deadline)
+            if acc is None:
+                snap = self._scroll_to_bottom(win, bg, x, y, None, deadline)
+                acc = self._merge_older(snap, h["acc"])  # same chat -> catch up from bottom
         if acc is None:  # nothing usable cached: start over from the bottom
             acc = snap
             h = self._hist = {"acc": acc, "reached_start": False}
@@ -236,19 +244,15 @@ class ViberDesktop:
                 time.sleep(0.25)
                 cur = self._snapshot(win)
                 merged = self._merge_older(cur, acc)
-                back = 0
-                while merged is None and back < 4:  # jumped past the overlap -> step back
-                    bg.wheel(x, y, -1)
-                    back += 1
-                    time.sleep(0.3)
-                    cur = self._snapshot(win)
-                    merged = self._merge_older(cur, acc)
+                if merged is None:  # jumped past the overlap -> step back until it reappears
+                    merged = self._realign(win, bg, x, y, acc, 40, deadline + 10)
+                    cur = self._last_snap
                 if merged is None:
                     lost = True
                     break
                 added = len(merged) - len(acc)
                 if added == 0 and cur and cur[0] != acc[0]:
-                    step = 6  # still inside already-read history: catch up quickly
+                    step = 10  # still inside already-read history: catch up quickly
                 elif added == 0:
                     stalls += 1  # top of history, or Viber still loading older messages
                     if stalls >= 4 and self._scroll_pos(win) <= 0.5:
@@ -276,6 +280,22 @@ class ViberDesktop:
                                 + ("" if reached_start or not need else
                                    f" of {need} requested; call again to continue")})
         return out
+
+    def _realign(self, win, bg, x: int, y: int, acc: List[Dict], max_ticks: int,
+                 deadline: float) -> Optional[List[Dict]]:
+        """Wheel down in small steps until the view overlaps `acc` again (merged list) or give up."""
+        self._last_snap = []
+        moved = 0
+        while moved < max_ticks and time.time() < deadline:
+            n = 1 if moved < 4 else 2
+            bg.wheel(x, y, -n)
+            moved += n
+            time.sleep(0.3)
+            self._last_snap = self._snapshot(win)
+            merged = self._merge_older(self._last_snap, acc)
+            if merged is not None:
+                return merged
+        return None
 
     def _scroll_pos(self, win) -> float:
         """Feed scrollbar position, 0 (top of loaded history) .. 100 (newest). 100 if unknown."""
