@@ -36,7 +36,7 @@ Paths in `send_attachment` / `pull_latest_media` are paths on the Viber PC.
 |---|---|
 | `list_chats()` | screenshot of the chat list (titles aren't in the UI tree — read them from the image) |
 | `open_chat(query)` | search by name/number, open the first result; returns `opened=` + header screenshot |
-| `read_messages(limit)` | messages of the open chat, oldest→newest: `{direction: in/out, kind: text/media, text}` |
+| `read_messages(limit, older)` | messages of the open chat, oldest→newest: `{direction: in/out, kind: text/media, text}`. `older` pages back through history: `read_messages(20, 20)` = the 20 messages before the latest 20. Older history is loaded by scrolling the chat in the background (≈10 s per 40 messages, capped by `desktop.read_timeout`, default 15 s); if it runs out, a trailing `kind: notice` item says why |
 | `send_message(text)` | send text (Unicode, emoji, multi-line) to the open chat |
 | `send_attachment(local_path, caption)` | send any file; images/videos via Viber's preview with caption, documents directly (caption follows as a separate message) |
 | `pull_latest_media(count, dest_dir)` | copy newest files from `Documents\ViberDownloads` |

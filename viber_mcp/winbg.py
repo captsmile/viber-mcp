@@ -47,7 +47,7 @@ for _f, _a, _r in (
 ):
     _f.argtypes, _f.restype = _a, _r
 
-WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL = 0x200, 0x201, 0x202, 0x20A
 WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x100, 0x101, 0x102
 VK_BACK, VK_RETURN, VK_SHIFT, VK_CONTROL, VK_ESCAPE, VK_DELETE = 0x08, 0x0D, 0x10, 0x11, 0x1B, 0x2E
 VK_LSHIFT, VK_LCONTROL = 0xA0, 0xA2
@@ -93,6 +93,14 @@ class BackgroundWindow:
     def click_rect(self, r) -> None:
         """Click the center of a uiautomation Rect (screen coords)."""
         self.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+
+    def wheel(self, sx: int, sy: int, ticks: int) -> None:
+        """Mouse-wheel at screen coords; ticks > 0 scrolls up, < 0 down."""
+        lp = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
+        delta = 120 if ticks > 0 else -120
+        for _ in range(abs(ticks)):
+            u32.PostMessageW(self.hwnd, WM_MOUSEWHEEL, (delta & 0xFFFF) << 16, lp)
+            time.sleep(0.04)
 
     # ---- keyboard -------------------------------------------------------------
     @staticmethod

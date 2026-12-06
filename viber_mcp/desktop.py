@@ -54,6 +54,7 @@ class ViberDesktop:
         self.cls = {**DEFAULT_CLASSES, **d.get("classes", {})}
         self.delay = float(d.get("ui_delay", 1.0))
         self.restore_focus = bool(d.get("restore_focus", True))
+        self.read_timeout = float(d.get("read_timeout", 15))
         self._lock = threading.RLock()
 
     # ---- plumbing ---------------------------------------------------------
@@ -177,11 +178,109 @@ class ViberDesktop:
         self._clear_search(win, bg)  # restore the normal chat list
         return opened
 
-    def read_messages(self, limit: int = 20) -> List[Dict]:
-        return self._call(self._read_messages, limit)
+    def read_messages(self, limit: int = 20, older: int = 0) -> List[Dict]:
+        return self._call(self._read_messages, limit, older)
 
-    def _read_messages(self, limit: int) -> List[Dict]:
-        win, _ = self._window()
+    def _read_messages(self, limit: int, older: int = 0) -> List[Dict]:
+        """`limit` messages ending `older` messages before the newest one (older=0 -> latest).
+
+        When more history is needed than is currently loaded, the feed is scrolled up with
+        background wheel messages (Viber lazy-loads history) and scrolled back afterwards.
+        The whole call is bounded by desktop.read_timeout seconds (default 15); if history
+        runs out or time is up, fewer messages are returned plus a trailing
+        {"kind": "notice"} item saying why.
+        """
+        win, bg = self._window()
+        acc = self._snapshot(win)
+        older = max(0, older)
+        need = (limit or 0) + older
+        if older == 0 and (not limit or len(acc) >= limit):
+            return acc[-limit:] if limit else acc
+        deadline = time.time() + self.read_timeout
+        S = self._require(win, "chat_stack").BoundingRectangle
+        x, y = (S.left + S.right) // 2, (S.top + S.bottom) // 2
+        acc = self._scroll_to_bottom(win, bg, x, y, acc, deadline)  # start from the newest
+        bottom = acc[-1] if acc else None
+        stalls, reason = 0, None
+        try:
+            while len(acc) < need:
+                if time.time() > deadline - 3:  # keep ~3 s to scroll back
+                    reason = "time limit reached"
+                    break
+                bg.wheel(x, y, 3)
+                time.sleep(0.25)
+                merged = self._merge_older(self._snapshot(win), acc)
+                back = 0
+                while merged is None and back < 3:  # jumped past the overlap -> step back
+                    bg.wheel(x, y, -1)
+                    back += 1
+                    time.sleep(0.3)
+                    merged = self._merge_older(self._snapshot(win), acc)
+                if merged is None:
+                    reason = "lost track of the scroll position"
+                    break
+                if len(merged) == len(acc):
+                    stalls += 1  # top of history, or Viber still loading it
+                    if stalls >= 4:
+                        reason = "start of the chat reached"
+                        break
+                    time.sleep(0.5 * stalls)
+                else:
+                    stalls = 0
+                acc = merged
+        finally:
+            self._scroll_to_bottom(win, bg, x, y, None, deadline + 5, bottom)
+        end = max(0, len(acc) - older)
+        out = acc[max(0, end - limit):end] if limit else acc[:end]
+        if reason and len(acc) < need:
+            out.append({"direction": "", "kind": "notice",
+                        "text": f"{reason}: only {len(acc)} of {need} messages loaded"})
+        return out
+
+    def _scroll_to_bottom(self, win, bg, x: int, y: int, snap: Optional[List[Dict]] = None,
+                          deadline: float = 0, bottom: Optional[Dict] = None) -> List[Dict]:
+        """Wheel down until the known newest message is last (or the feed stops changing)."""
+        snap = snap if snap is not None else self._snapshot(win)
+        deadline = deadline or time.time() + 5
+        while True:
+            if bottom is not None and snap and snap[-1] == bottom:
+                return snap
+            bg.wheel(x, y, -30)
+            time.sleep(0.3)
+            nxt = self._snapshot(win)
+            if (bottom is None and nxt == snap) or time.time() > deadline:
+                return nxt
+            snap = nxt
+
+    @staticmethod
+    def _merge_older(snap: List[Dict], acc: List[Dict]) -> Optional[List[Dict]]:
+        """Prepend messages from `snap` (a view scrolled further up) to `acc`, aligning on
+        the longest suffix of snap that equals a prefix of acc. None if they don't overlap."""
+        if not acc:
+            return list(snap)
+        # Require >= 2 matching messages so one repeated item (e.g. two media bubbles,
+        # which carry no text) can't create a false alignment.
+        for k in range(min(len(snap), len(acc)), min(2, len(snap), len(acc)) - 1, -1):
+            if snap[len(snap) - k:] == acc[:k]:
+                return snap[:len(snap) - k] + acc
+        # Whole snapshot may sit inside acc (nothing new loaded yet).
+        n = len(snap)
+        if n and any(acc[i:i + n] == snap for i in range(len(acc) - n + 1)):
+            return acc
+        return None
+
+    def _snapshot(self, win) -> List[Dict]:
+        # Feed items are virtualized: while the feed scrolls/loads, an element can vanish
+        # mid-walk (COMError). Let the layout settle and walk again.
+        for attempt in range(4):
+            try:
+                return self._snapshot_once(win)
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(0.4)
+
+    def _snapshot_once(self, win) -> List[Dict]:
         stack = self._require(win, "chat_stack")
         S = stack.BoundingRectangle
         items = []
@@ -202,8 +301,7 @@ class ViberDesktop:
                 right = max(k.BoundingRectangle.right for k in kids)
                 items.append((r.top, self._direction(S, left, right), "media", ""))
         items.sort(key=lambda x: x[0])
-        out = [{"direction": d, "kind": k, "text": t} for _, d, k, t in items]
-        return out[-limit:] if limit else out
+        return [{"direction": d, "kind": k, "text": t} for _, d, k, t in items]
 
     @staticmethod
     def _direction(S, left: int, right: int) -> str:

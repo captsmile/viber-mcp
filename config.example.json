@@ -11,6 +11,7 @@
     "exe": "%LOCALAPPDATA%\\Viber\\Viber.exe",
     "downloads_dir": "~\\Documents\\ViberDownloads",
     "ui_delay": 1.0,
+    "read_timeout": 15,
     "classes": {
       "search_input": "TextFieldItem_",
       "split_view": "SplitView_",
