@@ -10,6 +10,7 @@
     "window_title": "Rakuten Viber",
     "exe": "%LOCALAPPDATA%\\Viber\\Viber.exe",
     "downloads_dir": "~\\Documents\\ViberDownloads",
+    "documents_dir": "~\\Downloads",
     "ui_delay": 1.0,
     "read_timeout": 30,
     "history_ttl": 600,
@@ -27,8 +28,12 @@
       "preview_caption": "TextArea_",
       "preview_send": "RoundIconButton_",
       "feed_scrollbar": "ScrollBar_",
-      "scroll_to_bottom": "ScrollToBottomItem_"
+      "scroll_to_bottom": "ScrollToBottomItem_",
+      "feed_button": "RoundIconButton_",
+      "forward_max_size": 27,
+      "profile_button": "ProfileButton_"
     },
-    "restore_focus": true
+    "restore_focus": true,
+    "title_min_score": 0.8
   }
 }

@@ -183,6 +183,33 @@ class BackgroundWindow:
     # ---- capture --------------------------------------------------------------
     def capture_png(self, crop: Optional[Tuple[int, int, int, int]] = None) -> bytes:
         """PNG of the window (even if covered). crop = (left, top, right, bottom) in screen coords."""
+        buf, w, h = self.capture_raw()
+        wl, wtop, _, _ = self.rect()
+        x0, y0, x1, y1 = 0, 0, w, h
+        if crop:
+            x0, y0 = max(0, crop[0] - wl), max(0, crop[1] - wtop)
+            x1, y1 = min(w, crop[2] - wl), min(h, crop[3] - wtop)
+        return _png_from_bgra(buf, w, x0, y0, x1, y1)
+
+    def capture_pixels(self) -> "Pixels":
+        """Window bitmap with a screen-coordinate pixel accessor (for layout probing)."""
+        buf, w, h = self.capture_raw()
+        wl, wtop, _, _ = self.rect()
+        return Pixels(buf, w, h, wl, wtop)
+
+    def capture_region(self, left: int, top: int, right: int, bottom: int):
+        """(BGRA bytes, width, height, (left, top)) of a screen-coordinate region of the window."""
+        buf, w, h = self.capture_raw()
+        wl, wtop, _, _ = self.rect()
+        x0, y0 = max(0, left - wl), max(0, top - wtop)
+        x1, y1 = min(w, right - wl), min(h, bottom - wtop)
+        if x1 <= x0 or y1 <= y0:
+            return b"", 0, 0, (left, top)
+        rows = [buf[(y * w + x0) * 4:(y * w + x1) * 4] for y in range(y0, y1)]
+        return b"".join(rows), x1 - x0, y1 - y0, (wl + x0, wtop + y0)
+
+    def capture_raw(self) -> Tuple[bytes, int, int]:
+        """Top-down BGRA bytes of the whole window, its width and height."""
         wl, wtop, wr, wb = self.rect()
         w, h = wr - wl, wb - wtop
         sdc = u32.GetDC(None)
@@ -200,11 +227,22 @@ class BackgroundWindow:
             g32.DeleteObject(bmp)
             g32.DeleteDC(mdc)
             u32.ReleaseDC(None, sdc)
-        x0, y0, x1, y1 = 0, 0, w, h
-        if crop:
-            x0, y0 = max(0, crop[0] - wl), max(0, crop[1] - wtop)
-            x1, y1 = min(w, crop[2] - wl), min(h, crop[3] - wtop)
-        return _png_from_bgra(buf.raw, w, x0, y0, x1, y1)
+        return buf.raw, w, h
+
+
+class Pixels:
+    """RGB lookup in a captured window bitmap, by screen coordinates."""
+
+    def __init__(self, raw: bytes, w: int, h: int, left: int, top: int):
+        self.raw, self.w, self.h, self.left, self.top = raw, w, h, left, top
+
+    def __call__(self, sx: int, sy: int) -> Tuple[int, int, int]:
+        x, y = sx - self.left, sy - self.top
+        if not (0 <= x < self.w and 0 <= y < self.h):
+            return (0, 0, 0)
+        i = (y * self.w + x) * 4
+        b, g, r = self.raw[i], self.raw[i + 1], self.raw[i + 2]
+        return (r, g, b)
 
 
 def _png_from_bgra(raw: bytes, stride_px: int, x0: int, y0: int, x1: int, y1: int) -> bytes:

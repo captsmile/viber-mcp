@@ -65,17 +65,32 @@ def list_chats() -> Image:
 
 @mcp.tool()
 def open_chat(query: str):
-    """Open a chat by searching for its name/number and opening the first result.
-    Returns 'opened=True|False' plus a screenshot of the chat header — CHECK the
-    title in the image before sending anything."""
-    ok = viber().open_chat(query)
-    return [f"opened={ok}", Image(data=viber().screenshot("chat_header"), format="png")]
+    """Open a chat by name/number. The search result whose title matches `query` is opened
+    (read with the bundled OCR) and the chat header is checked afterwards.
+    Returns [json {result, title}, header screenshot]. result:
+      opened / already_open -> title is what the header shows
+      not_found             -> no matching search result
+      wrong_chat            -> something else opened (see title) — don't send there
+      ambiguous             -> several chats match (see candidates) — nothing opened; use the full name
+      not_typed             -> the query didn't reach the search box
+      unverified            -> the name can't be checked by OCR (see warning); the first result was
+                               opened without checking — look at the image before doing anything."""
+    res = viber().open_chat(query)
+    return [json.dumps(res, ensure_ascii=False), Image(data=viber().screenshot("chat_header"), format="png")]
+
+
+@mcp.tool()
+def current_chat():
+    """Title of the currently open chat (OCR of the header) plus a header screenshot."""
+    return [viber().chat_title(), Image(data=viber().screenshot("chat_header"), format="png")]
 
 
 @mcp.tool()
 def read_messages(limit: int = 20, older: int = 0, timeout_s: float = 0) -> list:
     """Read messages of the open chat, oldest->newest:
-    [{direction: 'in'|'out', kind: 'text'|'media', text}].
+    [{direction: 'in'|'out', kind: 'text'|'media'|'call', text}].
+    media = a photo/video/file bubble (no text; see it with screenshot('chat'), fetch files
+    with download_attachment); call = a call notice (direction '').
 
     older: skip this many newest messages (pagination). Chain calls to walk back through
       history without duplicates: (100, 0), (100, 100), (100, 200)... Each call continues
@@ -92,24 +107,48 @@ def read_messages(limit: int = 20, older: int = 0, timeout_s: float = 0) -> list
 
 
 @mcp.tool()
-def send_message(text: str) -> bool:
-    """Type and send a text message in the currently open chat."""
-    return viber().send_message(text)
+def send_message(chat: str, text: str) -> bool:
+    """Send a text message to `chat` (its name as shown in Viber, or a distinctive part of it).
+    The open chat's title is checked first (OCR); if it's a different chat, `chat` is opened.
+    Nothing is sent unless the title matches."""
+    return viber().send_message(chat, text)
 
 
 @mcp.tool()
-def send_attachment(local_path: str, caption: str = "") -> bool:
-    """Send a local file (path on the Viber PC) as an attachment in the open chat.
+def send_attachment(chat: str, local_path: str, caption: str = "") -> bool:
+    """Send a local file (path on the Viber PC) to `chat` (checked like send_message).
     Any type: images/videos go through Viber's preview (caption attached); documents
     (txt, docx, xlsx, pdf, ...) are sent directly and the caption follows as a separate message."""
-    return viber().send_attachment(local_path, caption or None)
+    return viber().send_attachment(chat, local_path, caption or None)
 
 
 @mcp.tool()
-def pull_latest_media(count: int = 5, dest_dir: str = "") -> list:
-    """Copy the newest received files from Viber's downloads folder to dest_dir
-    (default paths.pull_dest). Returns local paths with size and time."""
-    return viber().pull_latest_media(count, dest_dir or None)
+def download_attachment(index: int = 0, timeout_s: float = 60) -> list:
+    """Download a FILE attachment (pdf/docx/xlsx/rar/...) shown in the open chat.
+    index: 0 = the newest attachment of the chat, 1 = the one before, ... — the same order
+    as kind='media' items in read_messages (counted from the end). The chat is scrolled to it.
+    Returns [json, image of the bubble] where json.status is:
+      downloaded         -> json.path / json.size: the saved file (usually in ~/Downloads)
+      already_downloaded -> not clicked (it would open the file); read the name from the image,
+                            json.recent lists the newest files in the download folders
+      not_available      -> the file expired on Viber's servers; ask the sender to resend
+      timeout            -> nothing appeared within timeout_s.
+    Photos/videos are not handled here: Viber saves them itself — use pull_latest_media."""
+    res = viber().download_attachment(index, timeout_s)
+    img = res.pop("image", None)
+    out = [json.dumps(res, ensure_ascii=False)]
+    if img:
+        out.append(Image(data=img, format="png"))
+    return out
+
+
+@mcp.tool()
+def pull_latest_media(count: int = 5, dest_dir: str = "", include_documents: bool = False) -> list:
+    """Copy the newest files Viber saved to dest_dir (default paths.pull_dest): media from
+    Documents/ViberDownloads; with include_documents=True also the user's Downloads folder,
+    where Viber saves documents (other programs' downloads are there too — check names).
+    Returns local paths with source, size and time."""
+    return viber().pull_latest_media(count, dest_dir or None, include_documents)
 
 
 def main():
